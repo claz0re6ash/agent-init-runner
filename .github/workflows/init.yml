@@ -1,0 +1,57 @@
+name: Project initializer
+on:
+  schedule:
+    - cron: '27 * * * *'
+  workflow_dispatch:
+    inputs:
+      smoke:
+        type: boolean
+        description: Check hosted runner without accessing any projects
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: project-init
+  cancel-in-progress: false
+jobs:
+  initialize:
+    if: github.ref == 'refs/heads/main' && !github.event.repository.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: python3 -m py_compile sync.py test_sync.py
+      - name: Obtain temporary GitHub App credentials
+        if: ${{ !inputs.smoke }}
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e
+        with:
+          client-id: ${{ secrets.INIT_CLIENT_ID }}
+          private-key: ${{ secrets.INIT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: write
+      - name: Read configuration without executing source code
+        if: ${{ !inputs.smoke }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+        run: |
+          set -eu
+          [[ "$SOURCE_REPO" =~ ^[a-zA-Z0-9._-]+$ ]]
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' clone -q --bare --depth=1 --single-branch -b main "https://github.com/$GITHUB_REPOSITORY_OWNER/$SOURCE_REPO.git" "$RUNNER_TEMP/config.git" 2>/dev/null
+          git -C "$RUNNER_TEMP/config.git" show HEAD:seen.json > "$RUNNER_TEMP/config.git/seen.json"
+      - name: Check disposable repositories
+        if: ${{ github.event_name == 'workflow_dispatch' && !inputs.smoke }}
+        env:
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          BUNDLE_DIR: ${{ runner.temp }}/config.git
+        run: python3 -B test_sync.py
+      - name: Process new projects
+        if: ${{ !inputs.smoke }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          BUNDLE_DIR: ${{ runner.temp }}/config.git
+        run: python3 -I sync.py

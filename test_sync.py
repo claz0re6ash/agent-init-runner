@@ -16,7 +16,7 @@ def test(branch):
   assert len(h)==40
   assert bootstrap(url,default)=='already configured'
   assert g('rev-parse','main').decode().strip()==h
-  assert g('ls-tree','-r','--name-only','main').count(b'/SKILL.md')==13
+  assert g('ls-tree','-r','--name-only','main').count(b'/SKILL.md')==sum(p.endswith('/SKILL.md') for p in latest())
   if branch:
    assert g('show','main:AGENTS.md').startswith(b'custom instructions')
    assert g('show','main:app.txt')==b'keep'

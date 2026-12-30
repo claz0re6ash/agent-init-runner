@@ -22,7 +22,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - run: python3 -m py_compile sync.py test_sync.py health.py
+      - run: python3 -m py_compile sync.py test_sync.py health.py skills.py
+      - name: Read public upstream as Git objects
+        if: ${{ !inputs.smoke }}
+        run: |
+          git clone --quiet --bare --depth=1 --single-branch -b main https://github.com/larchanka/skills.git "$RUNNER_TEMP/upstream.git"
+          echo "UPSTREAM_DIR=$RUNNER_TEMP/upstream.git" >> "$GITHUB_ENV"
+          python3 -B test_skills.py
       - name: Obtain temporary GitHub App credentials
         if: ${{ !inputs.smoke }}
         id: app
@@ -49,10 +55,10 @@ jobs:
           SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
           BUNDLE_DIR: ${{ runner.temp }}/config.git
         run: python3 -I health.py
-      - name: Process new projects
+      - name: Initialize projects and synchronize skills
         if: ${{ !inputs.smoke }}
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
           BUNDLE_DIR: ${{ runner.temp }}/config.git
-        run: python3 -I sync.py
+        run: python3 -B sync.py

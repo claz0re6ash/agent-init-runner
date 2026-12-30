@@ -37,7 +37,7 @@ def main():
         "# Project initializer checks\n\n"
         f"Verified in UTC on {today}\n\n"
         f"[Workflow run](https://github.com/{repo}/actions/runs/{run_id})\n\n"
-        "The 13 skills loaded in disposable repositories with an empty history, "
+        "The current skills loaded in disposable repositories with an empty history, "
         "an existing main branch and a different default branch. "
         "Existing instructions survived and a second pass created no extra commit.\n"
     )

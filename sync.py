@@ -1,5 +1,7 @@
-"""One-time owner bootstrap. Never checks out or executes target project files."""
+"""Owner project and skill synchronization. Never checks out or executes target project files."""
 from pathlib import Path
+from functools import cache
+from skills import CATALOG, PREFIX, LOCK, snapshot, fingerprint, plan
 import json, hashlib, subprocess, tempfile, os, re, sys, base64, shutil
 
 GIT=shutil.which('git')
@@ -17,7 +19,8 @@ def run(args,cwd=ROOT,data=None):
     return out.stdout
 def api(path):
     return json.loads(run([GH,'api','--hostname','github.com','--paginate','--slurp',path]))
-def bundle():
+@cache
+def installed():
     files={}
     entries=run([GIT,'ls-tree','-rz','HEAD','--','.agents','AGENTS.md','CLAUDE.md','GEMINI.md',
                  '.github/copilot-instructions.md','.cursor/rules/owner.mdc','.windsurf/rules/owner.md'])
@@ -27,9 +30,21 @@ def bundle():
         mode,kind,oid=meta.decode().split()
         if mode not in ('100644','100755'): raise ValueError('unsupported file')
         files[p.decode()]=(mode,run([GIT,'cat-file','blob',oid]))
-    if len(files)!=111 or sum(p.endswith('/SKILL.md') for p in files)!=13:
+    if CATALOG not in files or 'AGENTS.md' not in files:
         raise ValueError('unexpected bundle contents')
     return files
+
+
+@cache
+def latest():
+    return snapshot(os.environ['UPSTREAM_DIR'], installed()[CATALOG][1])
+
+
+def bundle():
+    rules = {p:v for p,v in installed().items() if not p.startswith('.agents/')}
+    return {**rules, **latest()}
+
+
 def merge(path,old,body):
     if old==body or not old:return body
     if path.startswith('.agents/'):
@@ -48,7 +63,7 @@ def merge(path,old,body):
     if add in text:return old
     if path in ('GEMINI.md','CLAUDE.md') and re.search(r'(?m)^@(?:\./)?AGENTS\.md\s*$',text):return old
     return old+b'\n\n'+add.encode()+b'\n'
-def bootstrap(url,default,confirm=lambda:None):
+def bootstrap(url,default,confirm=lambda:None,update=False):
     with tempfile.TemporaryDirectory(prefix='owner-init-') as tmp:
         def git(*args,data=None):
             return run([GIT,'-c','credential.helper=','-c','credential.helper=!gh auth git-credential','-c','core.hooksPath=disabled-hooks','-c','commit.gpgSign=false',*args],tmp,data)
@@ -70,13 +85,25 @@ def bootstrap(url,default,confirm=lambda:None):
                 existing[path.decode(errors='surrogateescape')]=info.decode().split()
         lower={k.casefold():k for k in existing}
         changes=[]
-        for path,(mode,x) in bundle().items():
+        if update:
+            if LOCK in existing:
+                if existing[LOCK][0] != '100644':
+                    raise ValueError('Invalid lock mode')
+                previous=json.loads(git('cat-file','blob',existing[LOCK][2]))['files']
+            else:
+                previous={p:fingerprint(*v) for p,v in installed().items()
+                          if p==CATALOG or p.startswith(PREFIX)}
+            current={p:m+':'+oid for p,(m,_,oid) in existing.items() if p.startswith('.agents/')}
+            selected=plan(latest(),current,previous)
+        else:
+            selected=bundle()
+        for path,(mode,x) in selected.items():
             if lower.get(path.casefold(),path)!=path or any(k.casefold().startswith(path.casefold()+'/') for k in existing):
                 raise ValueError('path collision: '+path)
             for folder in Path(path).parents:
                 if folder.as_posix().casefold() in lower:raise ValueError('non-directory parent')
             oid=hashlib.sha1(b'blob %d\0'%len(x)+x).hexdigest()
-            if path in existing:
+            if path in existing and not update:
                 mode,kind,old=existing[path]
                 if mode not in ('100644','100755'):raise ValueError('non-file: '+path)
                 if old==oid:continue
@@ -90,7 +117,7 @@ def bootstrap(url,default,confirm=lambda:None):
         if changes:
             git('update-index','--index-info',data=''.join(changes).encode())
             tree=git('write-tree').decode().strip()
-            oid=git('-c','user.name='+OWNER,'-c',f'user.email={UID}+{OWNER}@users.noreply.github.com','commit-tree',tree,*(['-p',parent] if parent else []),'-m','chore: configure agent rules and 13 portable skills [skip ci]').decode().strip()
+            oid=git('-c','user.name='+OWNER,'-c',f'user.email={UID}+{OWNER}@users.noreply.github.com','commit-tree',tree,*(['-p',parent] if parent else []),'-m','chore: sync portable agent skills [skip ci]').decode().strip()
         else:oid=parent
         confirm()
         if git('ls-remote','--heads','origin',target).decode().split()[:1]!=([refs[target]] if target in refs else []):raise ValueError('main changed')
@@ -106,23 +133,36 @@ def main():
     pages=api('installation/repositories?per_page=100')
     if not any(r['full_name']==CONTROL for page in pages for r in page['repositories']):
         raise ValueError('App installation does not include control repository')
-    for page in pages:
-        for r in page['repositories']:
-            rid=r['id']
-            if r['full_name'] in (CONTROL,os.environ['GITHUB_REPOSITORY']) or rid in seen or r['owner']['id']!=UID or r['fork'] or r['archived'] or r['disabled']:continue
-            name=r['name']
-            if not re.fullmatch('[a-zA-Z0-9_.-]+',name):raise ValueError('repository name')
-            def confirm():
-                live=api(f'repos/{OWNER}/{name}')[0]
-                if live['id']!=rid or live['owner']['id']!=UID or live['fork'] or live['archived']:raise ValueError('repository changed')
-            try:
-                status=bootstrap(f'https://github.com/{OWNER}/{name}.git',r['default_branch'],confirm)
+    refresh = installed().get(LOCK) != latest()[LOCK] or os.environ.get('GITHUB_EVENT_NAME')=='workflow_dispatch'
+    repos = [r for page in pages for r in page['repositories']]
+    # Commit the reference snapshot last so partial runs are retried.
+    for r in sorted(repos,key=lambda item:item['full_name']==CONTROL):
+        rid=r['id']
+        control=r['full_name']==CONTROL
+        if r['full_name']==os.environ['GITHUB_REPOSITORY'] or r['owner']['id']!=UID or r['fork'] or r['archived'] or r['disabled']:
+            continue
+        if control and failed:
+            continue
+        update=rid in seen or control
+        name=r['name']
+        if update and (not refresh or (name==OWNER and not r.get('size'))):
+            continue
+        if not re.fullmatch('[a-zA-Z0-9_.-]+',name):
+            raise ValueError('repository name')
+        def confirm():
+            live=api(f'repos/{OWNER}/{name}')[0]
+            if live['id']!=rid or live['owner']['id']!=UID or live['fork'] or live['archived']:
+                raise ValueError('repository changed')
+        try:
+            status=bootstrap(f'https://github.com/{OWNER}/{name}.git',r['default_branch'],confirm,update)
+            if not update:
                 seen.add(rid)
                 save_state(seen)
-                print('Project initialized')
-            except Exception as e:
-                failed+=1
-                print('Initialization failed. Check branch protection and file compatibility.',file=sys.stderr)
+            print('Project current' if status=='already configured' else 'Project synchronized')
+        except Exception as error:
+            failed+=1
+            reason = 'local edits' if str(error)=='Local skill conflict' else 'check permissions or file compatibility'
+            print('Sync failed:',reason,file=sys.stderr)
     print('Errors:',failed)
     return int(bool(failed))
 

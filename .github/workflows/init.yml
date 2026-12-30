@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - run: python3 -m py_compile sync.py test_sync.py
+      - run: python3 -m py_compile sync.py test_sync.py health.py
       - name: Obtain temporary GitHub App credentials
         if: ${{ !inputs.smoke }}
         id: app
@@ -42,12 +42,13 @@ jobs:
           [[ "$SOURCE_REPO" =~ ^[a-zA-Z0-9._-]+$ ]]
           git -c credential.helper= -c 'credential.helper=!gh auth git-credential' clone -q --bare --depth=1 --single-branch -b main "https://github.com/$GITHUB_REPOSITORY_OWNER/$SOURCE_REPO.git" "$RUNNER_TEMP/config.git" 2>/dev/null
           git -C "$RUNNER_TEMP/config.git" show HEAD:seen.json > "$RUNNER_TEMP/config.git/seen.json"
-      - name: Check disposable repositories
-        if: ${{ github.event_name == 'workflow_dispatch' && !inputs.smoke }}
+      - name: Verify repository initialization and refresh the periodic report
+        if: ${{ !inputs.smoke }}
         env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
           SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
           BUNDLE_DIR: ${{ runner.temp }}/config.git
-        run: python3 -B test_sync.py
+        run: python3 -I health.py
       - name: Process new projects
         if: ${{ !inputs.smoke }}
         env:

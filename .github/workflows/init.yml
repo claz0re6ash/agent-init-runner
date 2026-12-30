@@ -28,7 +28,7 @@ jobs:
         run: |
           git clone --quiet --bare --depth=1 --single-branch -b main https://github.com/larchanka/skills.git "$RUNNER_TEMP/upstream.git"
           echo "UPSTREAM_DIR=$RUNNER_TEMP/upstream.git" >> "$GITHUB_ENV"
-          python3 -B test_skills.py
+          UPSTREAM_DIR="$RUNNER_TEMP/upstream.git" python3 -B test_skills.py
       - name: Obtain temporary GitHub App credentials
         if: ${{ !inputs.smoke }}
         id: app
